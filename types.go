@@ -125,6 +125,41 @@ type CopyOptions struct {
 	// IfMatch / IfNoneMatch apply conditional preconditions on the destination.
 	IfMatch     string
 	IfNoneMatch string
+
+	// SourceIfMatch sets X-Amz-Copy-Source-If-Match so the copy succeeds only
+	// if the source object's ETag matches.
+	SourceIfMatch string
+}
+
+// ComposeSource identifies a source object to copy as one part in [Bucket.Compose].
+type ComposeSource struct {
+	// Bucket optionally overrides the source bucket. When empty, the
+	// destination bucket is used.
+	Bucket string
+
+	// Key is the source object key. Required.
+	Key string
+
+	// IfMatch sets X-Amz-Copy-Source-If-Match so the copy succeeds only if the
+	// source object's ETag matches.
+	IfMatch string
+}
+
+// ComposeOptions configures [Bucket.Compose].
+type ComposeOptions struct {
+	// ContentType sets the destination object's Content-Type header.
+	ContentType string
+
+	// Metadata sets user-defined x-amz-meta-* headers on the destination object.
+	Metadata map[string]string
+
+	// IfMatch / IfNoneMatch apply conditional preconditions on the destination.
+	IfMatch     string
+	IfNoneMatch string
+
+	// Concurrency controls how many UploadPartCopy requests run in parallel
+	// when composing multiple sources. Zero or 1 runs sequentially.
+	Concurrency int
 }
 
 // DeleteOptions configures [Bucket.DeleteMany].

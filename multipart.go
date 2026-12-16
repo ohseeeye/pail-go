@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 type initiateMultipartUploadResult struct {
@@ -131,10 +132,15 @@ func (b *Bucket) uploadPart(ctx context.Context, key, uploadID string, partNumbe
 	}, nil
 }
 
-func (b *Bucket) uploadPartCopy(ctx context.Context, srcBucket, srcKey, dstKey, uploadID string, partNumber int, startByte, endByte int64) (PartInfo, error) {
+func (b *Bucket) uploadPartCopy(ctx context.Context, srcBucket, srcKey, dstKey, uploadID string, partNumber int, startByte, endByte int64, sourceIfMatch string) (PartInfo, error) {
 	headers := make(http.Header)
 	headers.Set("X-Amz-Copy-Source", copySourceHeader(srcBucket, srcKey))
-	headers.Set("X-Amz-Copy-Source-Range", fmt.Sprintf("bytes=%d-%d", startByte, endByte))
+	if startByte >= 0 && endByte >= startByte {
+		headers.Set("X-Amz-Copy-Source-Range", fmt.Sprintf("bytes=%d-%d", startByte, endByte))
+	}
+	if sourceIfMatch != "" {
+		headers.Set("X-Amz-Copy-Source-If-Match", sourceIfMatch)
+	}
 
 	resp, err := b.client.do(ctx, requestSpec{
 		method: http.MethodPut,
@@ -167,9 +173,13 @@ func (b *Bucket) uploadPartCopy(ctx context.Context, srcBucket, srcKey, dstKey, 
 	if res.ETag == "" {
 		return PartInfo{}, fmt.Errorf("s3: UploadPartCopy %d returned empty ETag", partNumber)
 	}
+	var size int64
+	if startByte >= 0 && endByte >= startByte {
+		size = endByte - startByte + 1
+	}
 	return PartInfo{
 		PartNumber:   partNumber,
-		Size:         endByte - startByte + 1,
+		Size:         size,
 		ETag:         res.ETag,
 		LastModified: parseS3TimeOrZero(res.LastModified),
 	}, nil
@@ -413,11 +423,12 @@ func (b *Bucket) ListUploads(ctx context.Context, opts *ListUploadsOptions) iter
 func (b *Bucket) copyMultipart(ctx context.Context, srcBucket, srcKey, dstKey string, srcSize int64, opts *CopyOptions) (ObjectInfo, error) {
 	var contentType string
 	var metadata map[string]string
-	var ifMatch, ifNoneMatch string
+	var ifMatch, ifNoneMatch, sourceIfMatch string
 
 	if opts != nil {
 		ifMatch = opts.IfMatch
 		ifNoneMatch = opts.IfNoneMatch
+		sourceIfMatch = opts.SourceIfMatch
 		if opts.ReplaceMetadata {
 			contentType = opts.ContentType
 			metadata = opts.Metadata
@@ -449,7 +460,7 @@ func (b *Bucket) copyMultipart(ctx context.Context, srcBucket, srcKey, dstKey st
 		if end >= srcSize {
 			end = srcSize - 1
 		}
-		p, err := b.uploadPartCopy(ctx, srcBucket, srcKey, dstKey, uploadID, partNum, offset, end)
+		p, err := b.uploadPartCopy(ctx, srcBucket, srcKey, dstKey, uploadID, partNum, offset, end, sourceIfMatch)
 		if err != nil {
 			abort()
 			return ObjectInfo{}, err
@@ -464,6 +475,119 @@ func (b *Bucket) copyMultipart(ctx context.Context, srcBucket, srcKey, dstKey st
 		return ObjectInfo{}, err
 	}
 	info.Size = srcSize
+	info.ContentType = contentType
+	if len(metadata) > 0 {
+		info.Metadata = make(map[string]string, len(metadata))
+		for k, v := range metadata {
+			info.Metadata[strings.ToLower(k)] = v
+		}
+	}
+	return info, nil
+}
+
+func (b *Bucket) composeMultipart(ctx context.Context, dstKey string, sources []ComposeSource, opts *ComposeOptions) (ObjectInfo, error) {
+	var contentType string
+	var metadata map[string]string
+	var ifMatch, ifNoneMatch string
+	concurrency := 1
+	if opts != nil {
+		contentType = opts.ContentType
+		metadata = opts.Metadata
+		ifMatch = opts.IfMatch
+		ifNoneMatch = opts.IfNoneMatch
+		if opts.Concurrency > 1 {
+			concurrency = opts.Concurrency
+		}
+	}
+
+	uploadID, err := b.createMultipartUpload(ctx, dstKey, contentType, metadata)
+	if err != nil {
+		return ObjectInfo{}, err
+	}
+
+	abort := func() {
+		abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultAbortTimeout)
+		defer cancel()
+		_ = b.AbortUpload(abortCtx, dstKey, uploadID)
+	}
+
+	parts := make([]completedPart, len(sources))
+	if concurrency <= 1 {
+		for i, src := range sources {
+			srcBucket := src.Bucket
+			if srcBucket == "" {
+				srcBucket = b.name
+			}
+			p, err := b.uploadPartCopy(ctx, srcBucket, src.Key, dstKey, uploadID, i+1, -1, -1, src.IfMatch)
+			if err != nil {
+				abort()
+				return ObjectInfo{}, err
+			}
+			parts[i] = completedPart{PartNumber: p.PartNumber, ETag: p.ETag}
+		}
+	} else {
+		copyCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		sem := make(chan struct{}, concurrency)
+		var (
+			wg       sync.WaitGroup
+			mu       sync.Mutex
+			firstErr error
+		)
+		setErr := func(err error) {
+			mu.Lock()
+			if firstErr == nil {
+				firstErr = err
+				cancel()
+			}
+			mu.Unlock()
+		}
+	copyLoop:
+		for i, src := range sources {
+			select {
+			case sem <- struct{}{}:
+			case <-copyCtx.Done():
+				break copyLoop
+			}
+			mu.Lock()
+			failed := firstErr != nil
+			mu.Unlock()
+			if failed {
+				<-sem
+				break copyLoop
+			}
+			srcBucket := src.Bucket
+			if srcBucket == "" {
+				srcBucket = b.name
+			}
+			wg.Add(1)
+			go func(idx int, bucket, key, srcIfMatch string) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				p, err := b.uploadPartCopy(copyCtx, bucket, key, dstKey, uploadID, idx+1, -1, -1, srcIfMatch)
+				if err != nil {
+					setErr(err)
+					return
+				}
+				parts[idx] = completedPart{PartNumber: p.PartNumber, ETag: p.ETag}
+			}(i, srcBucket, src.Key, src.IfMatch)
+		}
+		wg.Wait()
+		if firstErr != nil {
+			abort()
+			return ObjectInfo{}, firstErr
+		}
+		if err := ctx.Err(); err != nil {
+			abort()
+			return ObjectInfo{}, err
+		}
+	}
+
+	info, err := b.completeMultipartUpload(ctx, dstKey, uploadID, parts, ifMatch, ifNoneMatch)
+	if err != nil {
+		abort()
+		return ObjectInfo{}, err
+	}
 	info.ContentType = contentType
 	if len(metadata) > 0 {
 		info.Metadata = make(map[string]string, len(metadata))

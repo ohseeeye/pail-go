@@ -1,7 +1,7 @@
 # pail-go (`package pail`) — Object-Store-Agnostic S3 Client Plan
 
 > **Module:** `github.com/ohseeeye/pail-go` (`package pail`)
-> **Status:** Phases 0–4 complete (root `pail` package + `auth` + `internal/s3uri`, verified against `pgsty/silo` and `SeaweedFS`); Phase 5 (`ocis3` integration) paused.
+> **Status:** Phases 0–5 complete (root `pail` package + `auth` + `internal/s3uri`, verified against `pgsty/silo` and `SeaweedFS`; `ohseeeye/oci/ocis3` migrated and merged in PR #5).
 
 ## 1. Problem & Goals
 
@@ -542,8 +542,8 @@ Following `oci.WireError`'s `Is()` pattern:
   - Default target: ephemeral `docker.io/pgsty/silo:latest` container (MinIO fork, zero Go test dependencies)
   - Optional targets via `S3_TEST_ENDPOINT`: `ohseeeye/pail`, AWS S3, GCS XML API (both Bearer and HMAC), and Cloudflare R2.
 
-### Phase 5 — `ohseeeye/oci/ocis3` Integration
-- Build `ocis3` on top of `s3sdk` to validate real-world OCI ergonomics (`BlobWriter`, `GetBlobRange`, `PushManifest` with `IfMatch`, `Descriptor.URLs` presigned redirects, and GC).
+### Phase 5 — `ohseeeye/oci/ocis3` Integration (Done)
+- Migrated `ohseeeye/oci/ocis3` onto `pail-go` (`ObjectWriter`, `GetRange`, conditional `PutBytes` for `IfMatch` / `TagHistory`, `DeleteMany`, `List`, and `PresignGet` for `ociserver.Redirecter`), passing the full OCI Distribution Spec 1.1 conformance suite and live MinIO integration tests.
 
 ---
 

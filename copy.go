@@ -148,6 +148,52 @@ func (b *Bucket) Move(ctx context.Context, srcKey, dstKey string, opts *CopyOpti
 	return info, nil
 }
 
+// Compose assembles dstKey server-side by concatenating sources in order.
+//
+// When sources has a single element, Compose takes the single-request CopyObject
+// fast path via [Bucket.Copy]. When sources has multiple elements, Compose uses
+// S3 multipart UploadPartCopy; per S3 rules, every non-final source object must
+// be at least [MinPartSize] (5 MiB) (and Cloudflare R2 additionally requires
+// non-final parts to have identical sizes).
+//
+// Note that S3 CopyObject and UploadPartCopy responses do not include the
+// resulting object's byte length, so the returned [ObjectInfo.Size] may be zero.
+func (b *Bucket) Compose(ctx context.Context, dstKey string, sources []ComposeSource, opts *ComposeOptions) (ObjectInfo, error) {
+	if err := b.validateKey(dstKey); err != nil {
+		return ObjectInfo{}, err
+	}
+	if len(sources) == 0 {
+		return ObjectInfo{}, errors.New("s3: compose requires at least one source")
+	}
+	if len(sources) > maxMultipartParts {
+		return ObjectInfo{}, fmt.Errorf("s3: compose exceeds maximum of %d sources", maxMultipartParts)
+	}
+	for i, src := range sources {
+		if src.Key == "" {
+			return ObjectInfo{}, fmt.Errorf("s3: compose source %d key is required", i)
+		}
+	}
+
+	if len(sources) == 1 {
+		copyOpts := &CopyOptions{
+			SourceBucket:  sources[0].Bucket,
+			SourceIfMatch: sources[0].IfMatch,
+		}
+		if opts != nil {
+			copyOpts.IfMatch = opts.IfMatch
+			copyOpts.IfNoneMatch = opts.IfNoneMatch
+			if opts.ContentType != "" || len(opts.Metadata) > 0 {
+				copyOpts.ReplaceMetadata = true
+				copyOpts.ContentType = opts.ContentType
+				copyOpts.Metadata = opts.Metadata
+			}
+		}
+		return b.Copy(ctx, sources[0].Key, dstKey, copyOpts)
+	}
+
+	return b.composeMultipart(ctx, dstKey, sources, opts)
+}
+
 func copySourceHeader(srcBucket, srcKey string) string {
 	return "/" + s3uri.Encode(srcBucket, true) + "/" + s3uri.Encode(srcKey, false)
 }
@@ -172,6 +218,9 @@ func copyOptionHeaders(srcBucket, srcKey string, opts *CopyOptions) http.Header 
 	}
 	if opts.IfNoneMatch != "" {
 		h.Set("If-None-Match", opts.IfNoneMatch)
+	}
+	if opts.SourceIfMatch != "" {
+		h.Set("X-Amz-Copy-Source-If-Match", opts.SourceIfMatch)
 	}
 	return h
 }
