@@ -1,0 +1,110 @@
+version: "2"
+
+linters:
+  default: standard
+  enable:
+    - errcheck
+    - govet
+    - staticcheck
+    - unused
+    - ineffassign
+    - revive
+    - gosec
+    - unconvert
+    - unparam
+    - misspell
+    - errname
+    - bodyclose
+    - noctx
+    - dupword
+    - durationcheck
+    - fatcontext
+    - intrange
+    - copyloopvar
+    - exptostd
+    - whitespace
+    - predeclared
+    - nilerr
+    - nosprintfhostport
+    - usestdlibvars
+    - usetesting
+
+  settings:
+    errcheck:
+      check-type-assertions: true
+      check-blank: false
+
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment
+        - shadow
+
+    revive:
+      rules:
+        - name: blank-imports
+        - name: context-as-argument
+        - name: context-keys-type
+        - name: dot-imports
+        - name: error-return
+        - name: error-strings
+        - name: error-naming
+        - name: exported
+          disabled: false
+        - name: increment-decrement
+        - name: var-naming
+          disabled: true
+        - name: package-comments
+          disabled: true
+        - name: range
+        - name: receiver-naming
+          disabled: true
+        - name: time-naming
+        - name: unexported-return
+        - name: indent-error-flow
+          disabled: true
+        - name: errorf
+        - name: empty-block
+        - name: superfluous-else
+        - name: unreachable-code
+
+    gosec:
+      excludes:
+        - G101 # hard-coded credentials (false positives in auth/test code)
+        - G104 # unhandled errors (noisy for resp.Body.Close patterns)
+        - G115 # integer overflow from type conversion
+        - G117 # secret field patterns (false positives on Credentials struct)
+        - G204 # subprocess with variable arguments (docker CLI in integration tests)
+        - G401 # MD5 required by S3 DeleteObjects Content-MD5 header
+        - G501 # crypto/md5 import required by S3 DeleteObjects Content-MD5 header
+        - G704 # SSRF (false positives for HTTP clients)
+
+    misspell:
+      locale: US
+
+  exclusions:
+    generated: strict
+    presets:
+      - std-error-handling
+      - common-false-positives
+    rules:
+      - path: _test\.go
+        linters:
+          - gosec
+          - errcheck
+          - unparam
+          - bodyclose
+          - noctx
+          - usestdlibvars
+          - dupword
+      - path: internal/
+        linters:
+          - revive
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
+
+run:
+  timeout: 5m
+  tests: true

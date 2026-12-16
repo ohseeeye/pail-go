@@ -1,0 +1,76 @@
+# https://taskfile.dev
+
+version: "3"
+
+vars:
+  GOLANGCI_LINT_VERSION: v2.10.1
+  LINT_IMAGE: "golangci/golangci-lint:{{.GOLANGCI_LINT_VERSION}}"
+
+tasks:
+  fmt:
+    desc: Check Go formatting
+    dir: '{{.ROOT_DIR}}'
+    cmds:
+      - |
+        files=$(gofmt -l .)
+        if [ -n "$files" ]; then
+          printf 'Run gofmt on:\n%s\n' "$files"
+          exit 1
+        fi
+
+  vet:
+    desc: Run go vet across unit and integration builds
+    dir: '{{.ROOT_DIR}}'
+    cmds:
+      - go vet ./...
+      - go vet -tags=integration ./...
+
+  lint:
+    desc: Run formatting, vet, and golangci-lint (Docker)
+    dir: '{{.ROOT_DIR}}'
+    cmds:
+      - task: fmt
+      - task: vet
+      - >-
+        docker run --rm
+        -v {{.ROOT_DIR}}:/workspace
+        -w /workspace
+        -e GOFLAGS=-buildvcs=false
+        -e GOLANGCI_LINT_CACHE=/tmp/.golangci-lint-cache
+        {{.LINT_IMAGE}}
+        golangci-lint run --build-tags=integration ./...
+
+  test:
+    desc: Run offline unit tests with race detector
+    dir: '{{.ROOT_DIR}}'
+    cmds:
+      - go test -race -count=1 ./...
+
+  test:integration:
+    desc: Run S3 conformance suite against ephemeral pgsty/silo and SeaweedFS containers (or S3_TEST_ENDPOINT)
+    dir: '{{.ROOT_DIR}}'
+    cmds:
+      - go test -tags=integration -race -count=1 -v -run TestS3Conformance ./...
+
+  test:silo:
+    desc: Run S3 conformance suite against pgsty/silo only
+    dir: '{{.ROOT_DIR}}'
+    env:
+      S3_TEST_BACKEND: silo
+    cmds:
+      - go test -tags=integration -race -count=1 -v -run TestS3Conformance ./...
+
+  test:seaweedfs:
+    desc: Run S3 conformance suite against SeaweedFS only
+    dir: '{{.ROOT_DIR}}'
+    env:
+      S3_TEST_BACKEND: seaweedfs
+    cmds:
+      - go test -tags=integration -race -count=1 -v -run TestS3Conformance ./...
+
+  check:
+    desc: Run formatting, vet, and unit tests
+    cmds:
+      - task: fmt
+      - task: vet
+      - task: test
