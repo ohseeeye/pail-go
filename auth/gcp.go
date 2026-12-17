@@ -33,6 +33,12 @@ type GCEMetadataOptions struct {
 	Now           func() time.Time
 }
 
+type tokenRefreshCall struct {
+	done  chan struct{}
+	token string
+	err   error
+}
+
 type gceTokenSource struct {
 	endpoint       string
 	serviceAccount string
@@ -41,9 +47,10 @@ type gceTokenSource struct {
 	refreshBuffer  time.Duration
 	now            func() time.Time
 
-	mu      sync.Mutex
-	token   string
-	expires time.Time
+	mu       sync.RWMutex
+	token    string
+	expires  time.Time
+	inflight *tokenRefreshCall
 }
 
 // GCEMetadata returns a cached [TokenSource] that fetches OAuth2 access tokens
@@ -88,32 +95,82 @@ func GCEMetadata(opts *GCEMetadataOptions) TokenSource {
 	}
 }
 
-func (g *gceTokenSource) Token(ctx context.Context) (string, error) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
+func (g *gceTokenSource) isFreshLocked() bool {
+	return g.token != "" && g.now().Add(g.refreshBuffer).Before(g.expires)
+}
 
-	now := g.now()
-	if g.token != "" && now.Add(g.refreshBuffer).Before(g.expires) {
-		return g.token, nil
+func (g *gceTokenSource) Token(ctx context.Context) (string, error) {
+	g.mu.RLock()
+	if g.isFreshLocked() {
+		tok := g.token
+		g.mu.RUnlock()
+		return tok, nil
+	}
+	g.mu.RUnlock()
+
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 
+	g.mu.Lock()
+	if g.isFreshLocked() {
+		tok := g.token
+		g.mu.Unlock()
+		return tok, nil
+	}
+
+	call := g.inflight
+	if call == nil {
+		call = &tokenRefreshCall{done: make(chan struct{})}
+		g.inflight = call
+		refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultRefreshTimeout)
+		go func() {
+			defer cancel()
+			tok, expires, err := g.fetchToken(refreshCtx)
+			g.mu.Lock()
+			if err == nil {
+				g.token = tok
+				g.expires = expires
+			}
+			g.inflight = nil
+			call.token = tok
+			call.err = err
+			close(call.done)
+			g.mu.Unlock()
+		}()
+	}
+	g.mu.Unlock()
+
+	select {
+	case <-call.done:
+		return call.token, call.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+func (g *gceTokenSource) fetchToken(ctx context.Context) (string, time.Time, error) {
+	now := g.now()
 	u := g.endpoint + "/computeMetadata/v1/instance/service-accounts/" + url.PathEscape(g.serviceAccount) + "/token"
 	if len(g.scopes) > 0 {
 		u += "?scopes=" + url.QueryEscape(strings.Join(g.scopes, ","))
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
 	req.Header.Set("Metadata-Flavor", "Google")
 
 	resp, err := g.client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("auth: GCE metadata token request: %w", err)
+		return "", time.Time{}, fmt.Errorf("auth: GCE metadata token request: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		drainBody(resp.Body)
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("auth: GCE metadata token status %d", resp.StatusCode)
+		return "", time.Time{}, fmt.Errorf("auth: GCE metadata token status %d", resp.StatusCode)
 	}
 
 	var payload struct {
@@ -121,13 +178,11 @@ func (g *gceTokenSource) Token(ctx context.Context) (string, error) {
 		ExpiresIn   int64  `json:"expires_in"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&payload); err != nil {
-		return "", fmt.Errorf("auth: decode GCE metadata token: %w", err)
+		return "", time.Time{}, fmt.Errorf("auth: decode GCE metadata token: %w", err)
 	}
 	if payload.AccessToken == "" {
-		return "", errors.New("auth: GCE metadata returned empty access_token")
+		return "", time.Time{}, errors.New("auth: GCE metadata returned empty access_token")
 	}
 
-	g.token = payload.AccessToken
-	g.expires = now.Add(time.Duration(payload.ExpiresIn) * time.Second)
-	return g.token, nil
+	return payload.AccessToken, now.Add(time.Duration(payload.ExpiresIn) * time.Second), nil
 }

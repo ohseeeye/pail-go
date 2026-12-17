@@ -165,7 +165,10 @@ func IMDS(opts *IMDSOptions) CredentialsProvider {
 		if err != nil {
 			return Credentials{}, fmt.Errorf("auth: IMDS credentials request: %w", err)
 		}
-		defer credResp.Body.Close()
+		defer func() {
+			drainBody(credResp.Body)
+			_ = credResp.Body.Close()
+		}()
 		if credResp.StatusCode != http.StatusOK {
 			return Credentials{}, fmt.Errorf("auth: IMDS credentials status %d", credResp.StatusCode)
 		}
@@ -248,7 +251,10 @@ func Container(opts *ContainerOptions) CredentialsProvider {
 		if err != nil {
 			return Credentials{}, fmt.Errorf("auth: container credentials request: %w", err)
 		}
-		defer resp.Body.Close()
+		defer func() {
+			drainBody(resp.Body)
+			_ = resp.Body.Close()
+		}()
 		if resp.StatusCode != http.StatusOK {
 			return Credentials{}, fmt.Errorf("auth: container credentials status %d", resp.StatusCode)
 		}
@@ -365,7 +371,10 @@ func WebIdentity(opts *WebIdentityOptions) CredentialsProvider {
 		if err != nil {
 			return Credentials{}, fmt.Errorf("auth: sts AssumeRoleWithWebIdentity: %w", err)
 		}
-		defer resp.Body.Close()
+		defer func() {
+			drainBody(resp.Body)
+			_ = resp.Body.Close()
+		}()
 		if resp.StatusCode != http.StatusOK {
 			return Credentials{}, parseSTSError(resp)
 		}
@@ -439,7 +448,10 @@ func AssumeRole(base CredentialsProvider, roleARN, region string, opts *AssumeRo
 		if err != nil {
 			return Credentials{}, fmt.Errorf("auth: sts AssumeRole: %w", err)
 		}
-		defer resp.Body.Close()
+		defer func() {
+			drainBody(resp.Body)
+			_ = resp.Body.Close()
+		}()
 		if resp.StatusCode != http.StatusOK {
 			return Credentials{}, parseSTSError(resp)
 		}

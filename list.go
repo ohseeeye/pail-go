@@ -92,6 +92,7 @@ func (b *Bucket) List(ctx context.Context, opts *ListOptions) iter.Seq2[ListEntr
 
 			var out listObjectsV2Result
 			decErr := xml.NewDecoder(resp.Body).Decode(&out)
+			drainBody(resp.Body)
 			_ = resp.Body.Close()
 			if decErr != nil {
 				yield(ListEntry{}, fmt.Errorf("s3: decode ListObjectsV2 response: %w", decErr))

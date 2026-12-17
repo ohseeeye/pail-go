@@ -23,7 +23,51 @@ const (
 
 	maxMultipartParts   = 10000
 	defaultAbortTimeout = 30 * time.Second
+	initialSmallBufCap  = 4 << 10
+	mediumSmallBufCap   = 64 << 10
+	largeSmallBufCap    = 512 << 10
+	maxPooledPartSize   = 64 << 20
+	maxSharedPartPools  = 8
 )
+
+var (
+	sharedPartPoolsMu sync.RWMutex
+	sharedPartPools   = make(map[int]*sync.Pool)
+)
+
+// sharedPartBufPool returns a process-wide sync.Pool for exact partSize buffers
+// when partSize is within [MinPartSize, maxPooledPartSize]. To prevent unbounded
+// memory use if callers vary partSize dynamically, at most maxSharedPartPools
+// distinct sizes are tracked.
+func sharedPartBufPool(partSize int) *sync.Pool {
+	if partSize < MinPartSize || partSize > maxPooledPartSize {
+		return nil
+	}
+	sharedPartPoolsMu.RLock()
+	p := sharedPartPools[partSize]
+	sharedPartPoolsMu.RUnlock()
+	if p != nil {
+		return p
+	}
+
+	sharedPartPoolsMu.Lock()
+	defer sharedPartPoolsMu.Unlock()
+	if p := sharedPartPools[partSize]; p != nil {
+		return p
+	}
+	if len(sharedPartPools) >= maxSharedPartPools {
+		return nil
+	}
+	sz := partSize
+	p = &sync.Pool{
+		New: func() any {
+			b := make([]byte, 0, sz)
+			return &b
+		},
+	}
+	sharedPartPools[partSize] = p
+	return p
+}
 
 // ObjectWriter provides a streaming, resumable handle for uploading an object,
 // modeled after ohseeeye/oci's BlobWriter.
@@ -109,6 +153,8 @@ func (b *Bucket) OpenWriter(ctx context.Context, key string, opts *WriterOptions
 		minPartSize:  b.effectiveMinPartSize(),
 		concurrency:  concurrency,
 		nextPart:     1,
+		bufPool:      make(chan []byte, concurrency+1),
+		sharedPool:   sharedPartBufPool(partSize),
 		parts:        make(map[int]PartInfo),
 	}
 	if concurrency > 1 {
@@ -173,6 +219,8 @@ func (b *Bucket) ResumeWriter(ctx context.Context, key, uploadID string, opts *W
 		uploadID:     uploadID,
 		nextPart:     maxPart + 1,
 		size:         totalSize,
+		bufPool:      make(chan []byte, concurrency+1),
+		sharedPool:   sharedPartBufPool(partSize),
 		parts:        partsMap,
 	}
 	if concurrency > 1 {
@@ -192,10 +240,12 @@ type objectWriter struct {
 	minPartSize  int
 	concurrency  int
 
-	uploadID string
-	nextPart int
-	size     int64
-	buf      []byte
+	uploadID   string
+	nextPart   int
+	size       int64
+	buf        []byte
+	bufPool    chan []byte
+	sharedPool *sync.Pool
 
 	closed    bool
 	committed bool
@@ -248,11 +298,9 @@ func (w *objectWriter) Write(p []byte) (int, error) {
 			}
 		}
 
-		if w.buf == nil {
-			w.buf = make([]byte, 0, w.partSize)
-		}
 		space := w.partSize - len(w.buf)
 		n := min(space, len(p))
+		w.ensureBuf(n)
 		w.buf = append(w.buf, p[:n]...)
 		p = p[n:]
 		written += n
@@ -270,22 +318,26 @@ func (w *objectWriter) Close() error {
 
 	if err := w.getError(); err != nil {
 		w.wg.Wait()
+		w.releaseAllBuffers()
 		return err
 	}
 
 	if len(w.buf) > 0 {
 		if len(w.buf) < w.minPartSize {
 			w.wg.Wait()
+			w.releaseAllBuffers()
 			return fmt.Errorf("s3: cannot pause multipart upload with %d buffered bytes (< %d minimum): %w",
 				len(w.buf), w.minPartSize, ErrPartTooSmall)
 		}
 		if err := w.flushBuffer(); err != nil {
 			w.wg.Wait()
+			w.releaseAllBuffers()
 			return err
 		}
 	}
 
 	w.wg.Wait()
+	w.releaseAllBuffers()
 	return w.getError()
 }
 
@@ -312,10 +364,13 @@ func (w *objectWriter) Commit() (ObjectInfo, error) {
 			IfNoneMatch: w.opts.IfNoneMatch,
 		})
 		if err != nil {
+			// Drop the buffer without recycling it to sharedPool in case
+			// net/http is still unwinding a canceled write on it.
+			w.buf = nil
 			return ObjectInfo{}, err
 		}
 		w.committed = true
-		w.buf = nil
+		w.releaseAllBuffers()
 		w.cancelUpload()
 		return info, nil
 	}
@@ -325,12 +380,14 @@ func (w *objectWriter) Commit() (ObjectInfo, error) {
 	if len(w.buf) > 0 || (w.nextPart == 1 && len(w.parts) == 0) {
 		if err := w.flushBuffer(); err != nil {
 			w.wg.Wait()
+			w.releaseAllBuffers()
 			return ObjectInfo{}, err
 		}
 	}
 
 	w.wg.Wait()
 	if err := w.getError(); err != nil {
+		w.releaseAllBuffers()
 		return ObjectInfo{}, err
 	}
 
@@ -361,6 +418,7 @@ func (w *objectWriter) Commit() (ObjectInfo, error) {
 		}
 	}
 	w.committed = true
+	w.releaseAllBuffers()
 	w.cancelUpload()
 	return info, nil
 }
@@ -370,9 +428,9 @@ func (w *objectWriter) Cancel() error {
 		return nil
 	}
 	w.canceled = true
-	w.buf = nil
 	w.cancelUpload()
 	w.wg.Wait()
+	w.releaseAllBuffers()
 
 	if w.uploadID == "" {
 		return nil
@@ -416,6 +474,7 @@ func (w *objectWriter) flushBuffer() error {
 			w.recordError(err)
 			return err
 		}
+		w.releaseBuf(chunk)
 		w.mu.Lock()
 		w.parts[partNum] = p
 		w.mu.Unlock()
@@ -445,11 +504,104 @@ func (w *objectWriter) flushBuffer() error {
 			w.recordError(err)
 			return
 		}
+		w.releaseBuf(data)
 		w.mu.Lock()
 		w.parts[num] = p
 		w.mu.Unlock()
 	}(partNum, chunk)
 	return nil
+}
+
+func (w *objectWriter) ensureBuf(incoming int) {
+	if w.buf != nil {
+		needed := len(w.buf) + incoming
+		if cap(w.buf) < w.partSize && needed > cap(w.buf) {
+			newCap := nextSmallBufCap(needed, w.partSize)
+			var grown []byte
+			if newCap == w.partSize {
+				grown = w.acquireBuf()
+			} else {
+				grown = make([]byte, 0, newCap)
+			}
+			grown = append(grown, w.buf...)
+			w.buf = grown
+		}
+		return
+	}
+	if w.uploadID != "" {
+		w.buf = w.acquireBuf()
+		return
+	}
+	initCap := min(w.partSize, max(incoming, initialSmallBufCap))
+	if initCap == w.partSize {
+		w.buf = w.acquireBuf()
+		return
+	}
+	w.buf = make([]byte, 0, initCap)
+}
+
+// nextSmallBufCap steps the fast-path buffer coarsely (64 KiB -> 512 KiB -> partSize)
+// so tiny uploads stay small while streamed multi-megabyte uploads avoid repeated
+// multi-megabyte doubling copies on part 1.
+func nextSmallBufCap(needed, partSize int) int {
+	switch {
+	case needed <= mediumSmallBufCap && mediumSmallBufCap < partSize:
+		return mediumSmallBufCap
+	case needed <= largeSmallBufCap && largeSmallBufCap < partSize:
+		return largeSmallBufCap
+	default:
+		return partSize
+	}
+}
+
+func (w *objectWriter) acquireBuf() []byte {
+	select {
+	case b := <-w.bufPool:
+		return b[:0]
+	default:
+	}
+	if w.sharedPool != nil {
+		if bp, ok := w.sharedPool.Get().(*[]byte); ok && cap(*bp) == w.partSize {
+			return (*bp)[:0]
+		}
+	}
+	return make([]byte, 0, w.partSize)
+}
+
+func (w *objectWriter) releaseBuf(b []byte) {
+	if cap(b) != w.partSize {
+		return
+	}
+	select {
+	case w.bufPool <- b[:0]:
+		return
+	default:
+	}
+	if w.sharedPool != nil {
+		b = b[:0]
+		w.sharedPool.Put(&b)
+	}
+}
+
+func (w *objectWriter) releaseAllBuffers() {
+	if w.buf != nil {
+		if w.sharedPool != nil && cap(w.buf) == w.partSize {
+			b := w.buf[:0]
+			w.sharedPool.Put(&b)
+		}
+		w.buf = nil
+	}
+	for {
+		select {
+		case b := <-w.bufPool:
+			if w.sharedPool != nil && cap(b) == w.partSize {
+				b = b[:0]
+				w.sharedPool.Put(&b)
+			}
+		default:
+			return
+		}
+	}
 }
 
 func (w *objectWriter) recordError(err error) {

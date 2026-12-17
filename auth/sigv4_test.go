@@ -1,10 +1,12 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -97,4 +99,114 @@ func TestSigV4AWSOfficialVectors(t *testing.T) {
 			t.Fatalf("expected x-amz-security-token in SignedHeaders, got %q", got)
 		}
 	})
+}
+
+func TestSigV4SigningKeyCacheRotationAndDateRollover(t *testing.T) {
+	var (
+		mu     sync.Mutex
+		now    = time.Date(2026, 6, 1, 23, 59, 59, 0, time.UTC)
+		secret = "secret-v1"
+	)
+
+	signer := NewSigV4(
+		CredentialsFunc(func(context.Context) (Credentials, error) {
+			mu.Lock()
+			s := secret
+			mu.Unlock()
+			return Credentials{AccessKeyID: "AKIA", SecretAccessKey: s}, nil
+		}),
+		"us-east-1",
+		&SigV4Options{Now: func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		}},
+	)
+
+	// Initial day + secret-v1.
+	k1 := signer.signingKey("secret-v1", "20260601")
+	want1 := deriveSigningKey("secret-v1", "20260601", "us-east-1", "s3")
+	if !bytes.Equal(k1, want1) {
+		t.Fatal("initial signing key mismatch")
+	}
+
+	// Same day + secret hits cache and matches.
+	k1b := signer.signingKey("secret-v1", "20260601")
+	if !bytes.Equal(k1b, want1) {
+		t.Fatal("cached signing key mismatch")
+	}
+
+	// UTC date rollover must invalidate cache.
+	k2 := signer.signingKey("secret-v1", "20260602")
+	want2 := deriveSigningKey("secret-v1", "20260602", "us-east-1", "s3")
+	if !bytes.Equal(k2, want2) || bytes.Equal(k2, k1) {
+		t.Fatal("date rollover did not derive new signing key")
+	}
+
+	// Secret rotation on same day must invalidate cache.
+	k3 := signer.signingKey("secret-v2", "20260602")
+	want3 := deriveSigningKey("secret-v2", "20260602", "us-east-1", "s3")
+	if !bytes.Equal(k3, want3) || bytes.Equal(k3, k2) {
+		t.Fatal("secret rotation did not derive new signing key")
+	}
+
+	// Concurrent Authorize + Presign while rotating date and secret under -race.
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 50 {
+				if id == 0 && i%10 == 0 {
+					mu.Lock()
+					now = now.Add(24 * time.Hour)
+					if i%20 == 0 {
+						secret = "secret-rot-a"
+					} else {
+						secret = "secret-rot-b"
+					}
+					mu.Unlock()
+				}
+				req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://b.s3.us-east-1.amazonaws.com/k", nil)
+				if i%2 == 0 {
+					if err := signer.Authorize(context.Background(), req, EmptyPayloadSHA256); err != nil {
+						t.Errorf("Authorize: %v", err)
+						return
+					}
+				} else {
+					if _, err := signer.Presign(context.Background(), req, time.Minute); err != nil {
+						t.Errorf("Presign: %v", err)
+						return
+					}
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func TestCollapseSpacesEquivalence(t *testing.T) {
+	cases := []string{
+		"",
+		" ",
+		"   ",
+		"application/octet-stream",
+		"bytes=0-9",
+		"hello world",
+		" leading",
+		"trailing ",
+		"  both  ",
+		"a  b   c",
+		"a\tb\nc\rd",
+		"non\u00a0breaking",
+		"café",
+		"café  latte",
+	}
+	for _, in := range cases {
+		got := collapseSpaces(in)
+		want := strings.Join(strings.Fields(in), " ")
+		if got != want {
+			t.Fatalf("collapseSpaces(%q) = %q, want %q", in, got, want)
+		}
+	}
 }

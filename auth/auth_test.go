@@ -94,3 +94,100 @@ func TestCachedRefresh(t *testing.T) {
 		t.Fatalf("refreshed call = %+v, calls=%d, err=%v", c3, calls.Load(), err)
 	}
 }
+
+func TestCachedConcurrentRefreshAndCallerCancellation(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+
+	p := Cached(CredentialsFunc(func(ctx context.Context) (Credentials, error) {
+		if calls.Add(1) == 1 {
+			close(started)
+		}
+		select {
+		case <-release:
+			return Credentials{
+				AccessKeyID:     "ak-fresh",
+				SecretAccessKey: "sk-fresh",
+				Expires:         time.Now().Add(time.Hour),
+			}, nil
+		case <-ctx.Done():
+			return Credentials{}, ctx.Err()
+		}
+	}), nil)
+
+	// Start 15 healthy callers and 5 callers whose contexts cancel mid-refresh.
+	const healthyCount = 15
+	const canceledCount = 5
+
+	var (
+		wg         sync.WaitGroup
+		healthyErr = make(chan error, healthyCount)
+		cancelErr  = make(chan error, canceledCount)
+	)
+
+	// Launch first healthy caller so refresh starts.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		c, err := p.Credentials(context.Background())
+		if err != nil {
+			healthyErr <- err
+			return
+		}
+		if c.AccessKeyID != "ak-fresh" {
+			healthyErr <- context.DeadlineExceeded
+		}
+	}()
+	<-started
+
+	// Launch remaining healthy callers while refresh is in flight.
+	for range healthyCount - 1 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c, err := p.Credentials(context.Background())
+			if err != nil {
+				healthyErr <- err
+				return
+			}
+			if c.AccessKeyID != "ak-fresh" {
+				healthyErr <- context.DeadlineExceeded
+			}
+		}()
+	}
+
+	// Launch callers with short-lived contexts; they should unblock with
+	// context.Canceled without aborting the shared refresh.
+	var cancelWg sync.WaitGroup
+	for range canceledCount {
+		cancelWg.Add(1)
+		go func() {
+			defer cancelWg.Done()
+			cctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+			defer cancel()
+			_, err := p.Credentials(cctx)
+			cancelErr <- err
+		}()
+	}
+
+	// Wait for all canceled callers to unblock BEFORE releasing the refresh.
+	cancelWg.Wait()
+	close(cancelErr)
+	for err := range cancelErr {
+		if err != context.DeadlineExceeded {
+			t.Fatalf("expected canceled waiter to return context.DeadlineExceeded, got %v", err)
+		}
+	}
+
+	// Now complete the shared refresh; all healthy callers must succeed from the single call.
+	close(release)
+	wg.Wait()
+	close(healthyErr)
+	for err := range healthyErr {
+		t.Fatalf("healthy caller failed: %v", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected singleflight refresh to invoke provider once, got %d", got)
+	}
+}

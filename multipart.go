@@ -81,7 +81,10 @@ func (b *Bucket) createMultipartUpload(ctx context.Context, key, contentType str
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		drainBody(resp.Body)
+		_ = resp.Body.Close()
+	}()
 
 	var out initiateMultipartUploadResult
 	if err := xml.NewDecoder(resp.Body).Decode(&out); err != nil {
@@ -119,7 +122,10 @@ func (b *Bucket) uploadPart(ctx context.Context, key, uploadID string, partNumbe
 	if err != nil {
 		return PartInfo{}, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		drainBody(resp.Body)
+		_ = resp.Body.Close()
+	}()
 
 	etag := resp.Header.Get("ETag")
 	if etag == "" {
@@ -263,6 +269,7 @@ func (b *Bucket) AbortUpload(ctx context.Context, key, uploadID string) error {
 	if err != nil {
 		return err
 	}
+	drainBody(resp.Body)
 	return resp.Body.Close()
 }
 
@@ -298,6 +305,7 @@ func (b *Bucket) ListParts(ctx context.Context, key, uploadID string) ([]PartInf
 
 		var out listPartsResult
 		decErr := xml.NewDecoder(resp.Body).Decode(&out)
+		drainBody(resp.Body)
 		_ = resp.Body.Close()
 		if decErr != nil {
 			return nil, fmt.Errorf("s3: decode ListParts response: %w", decErr)
@@ -379,6 +387,7 @@ func (b *Bucket) ListUploads(ctx context.Context, opts *ListUploadsOptions) iter
 
 			var out listMultipartUploadsResult
 			decErr := xml.NewDecoder(resp.Body).Decode(&out)
+			drainBody(resp.Body)
 			_ = resp.Body.Close()
 			if decErr != nil {
 				yield(UploadInfo{}, fmt.Errorf("s3: decode ListMultipartUploads response: %w", decErr))

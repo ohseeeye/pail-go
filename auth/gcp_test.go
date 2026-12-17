@@ -53,3 +53,68 @@ func TestGCEMetadata(t *testing.T) {
 		t.Fatalf("Token 3 = %q, calls=%d, err=%v", tok3, calls.Load(), err)
 	}
 }
+
+func TestGCEMetadataConcurrentRefreshAndCallerCancellation(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/computeMetadata/v1/instance/service-accounts/default/token", func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			close(started)
+		}
+		select {
+		case <-release:
+			_, _ = io.WriteString(w, `{"access_token":"gce-fresh","expires_in":3600,"token_type":"Bearer"}`+"\n")
+		case <-r.Context().Done():
+			w.WriteHeader(http.StatusRequestTimeout)
+		}
+	})
+
+	ts := GCEMetadata(&GCEMetadataOptions{
+		Endpoint:  "http://metadata.google.internal",
+		Transport: handlerTransport{h: mux},
+	})
+
+	const healthyCount = 10
+	var wg sync.WaitGroup
+	errCh := make(chan error, healthyCount)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		tok, err := ts.Token(context.Background())
+		if err != nil || tok != "gce-fresh" {
+			errCh <- context.DeadlineExceeded
+		}
+	}()
+	<-started
+
+	for range healthyCount - 1 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tok, err := ts.Token(context.Background())
+			if err != nil || tok != "gce-fresh" {
+				errCh <- context.DeadlineExceeded
+			}
+		}()
+	}
+
+	cctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := ts.Token(cctx); err != context.DeadlineExceeded {
+		t.Fatalf("expected waiter timeout, got %v", err)
+	}
+
+	close(release)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("healthy caller failed: %v", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected singleflight GCE metadata fetch, got %d calls", got)
+	}
+}

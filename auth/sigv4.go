@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/ohseeeye/pail-go/internal/s3uri"
@@ -32,12 +33,19 @@ type SigV4Options struct {
 	Now func() time.Time
 }
 
+type cachedSigningKey struct {
+	secret    string
+	shortDate string
+	key       [sha256.Size]byte
+}
+
 // SigV4Authorizer signs requests and presigned URLs using AWS Signature Version 4.
 type SigV4Authorizer struct {
 	provider CredentialsProvider
 	region   string
 	service  string
 	now      func() time.Time
+	keyCache atomic.Pointer[cachedSigningKey]
 }
 
 // NewSigV4 returns an [Authorizer] (and [Presigner]) that signs requests using
@@ -127,7 +135,7 @@ func (a *SigV4Authorizer) Authorize(ctx context.Context, req *http.Request, payl
 		sha256Hex([]byte(canonicalRequest)),
 	}, "\n")
 
-	signingKey := deriveSigningKey(creds.SecretAccessKey, shortDate, a.region, a.service)
+	signingKey := a.signingKey(creds.SecretAccessKey, shortDate)
 	signature := hex.EncodeToString(hmacSHA256(signingKey, stringToSign))
 
 	authHeader := fmt.Sprintf("%s Credential=%s/%s, SignedHeaders=%s, Signature=%s",
@@ -199,7 +207,7 @@ func (a *SigV4Authorizer) Presign(ctx context.Context, req *http.Request, expire
 		sha256Hex([]byte(canonicalRequest)),
 	}, "\n")
 
-	signingKey := deriveSigningKey(creds.SecretAccessKey, shortDate, a.region, a.service)
+	signingKey := a.signingKey(creds.SecretAccessKey, shortDate)
 	signature := hex.EncodeToString(hmacSHA256(signingKey, stringToSign))
 
 	u := *req.URL
@@ -263,8 +271,42 @@ func shouldSignHeader(lower string) bool {
 	}
 }
 
+func (a *SigV4Authorizer) signingKey(secret, shortDate string) []byte {
+	if k := a.keyCache.Load(); k != nil && k.shortDate == shortDate && k.secret == secret {
+		return k.key[:]
+	}
+	derived := deriveSigningKey(secret, shortDate, a.region, a.service)
+	entry := &cachedSigningKey{
+		secret:    secret,
+		shortDate: shortDate,
+	}
+	copy(entry.key[:], derived)
+	a.keyCache.Store(entry)
+	return entry.key[:]
+}
+
 func collapseSpaces(s string) string {
-	return strings.Join(strings.Fields(s), " ")
+	if s == "" {
+		return ""
+	}
+	prevSpace := true // rejects leading spaces
+	for i := range len(s) {
+		c := s[i]
+		if c == ' ' {
+			if prevSpace {
+				return strings.Join(strings.Fields(s), " ")
+			}
+			prevSpace = true
+		} else if c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' || c >= 0x80 {
+			return strings.Join(strings.Fields(s), " ")
+		} else {
+			prevSpace = false
+		}
+	}
+	if prevSpace { // trailing space
+		return strings.Join(strings.Fields(s), " ")
+	}
+	return s
 }
 
 func deriveSigningKey(secret, shortDate, region, service string) []byte {

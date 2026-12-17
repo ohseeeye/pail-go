@@ -194,7 +194,10 @@ func (b *Bucket) PutBytes(ctx context.Context, key string, data []byte, opts *Pu
 	if err != nil {
 		return ObjectInfo{}, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		drainBody(resp.Body)
+		_ = resp.Body.Close()
+	}()
 
 	return putResultInfo(key, int64(len(data)), opts, resp.Header), nil
 }
@@ -227,6 +230,7 @@ func (b *Bucket) Put(ctx context.Context, key string, r io.Reader, opts *PutOpti
 	if contentLen < 0 || contentLen > int64(partSize) {
 		var wopts WriterOptions
 		wopts.PartSize = partSize
+		wopts.ForceMultipart = contentLen > int64(partSize)
 		if opts != nil {
 			wopts.ContentType = opts.ContentType
 			wopts.Metadata = opts.Metadata
@@ -259,7 +263,10 @@ func (b *Bucket) Put(ctx context.Context, key string, r io.Reader, opts *PutOpti
 	if err != nil {
 		return ObjectInfo{}, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		drainBody(resp.Body)
+		_ = resp.Body.Close()
+	}()
 
 	return putResultInfo(key, contentLen, opts, resp.Header), nil
 }
@@ -278,6 +285,7 @@ func (b *Bucket) Delete(ctx context.Context, key string) error {
 	if err != nil {
 		return err
 	}
+	drainBody(resp.Body)
 	return resp.Body.Close()
 }
 

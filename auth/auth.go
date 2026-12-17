@@ -4,12 +4,28 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"sync"
 	"time"
 )
 
-const defaultRefreshBuffer = 5 * time.Minute
+const (
+	defaultRefreshBuffer  = 5 * time.Minute
+	defaultRefreshTimeout = 30 * time.Second
+	maxDrainBytes         = 64 << 10
+)
+
+// drainBody discards up to maxDrainBytes from r so Go's HTTP/1.1 transport can
+// return the underlying persistent connection to its idle pool on Close.
+// TODO: Remove once go.mod is bumped to Go 1.27+, where net/http automatically
+// drains HTTP/1 response bodies on Close (golang/go#77370).
+func drainBody(r io.Reader) {
+	if r == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(r, maxDrainBytes))
+}
 
 // UnsignedPayload is the SigV4 sentinel value indicating that the request body
 // hash is omitted from the signature.
@@ -91,14 +107,21 @@ type CacheOptions struct {
 	Now func() time.Time
 }
 
+type credRefreshCall struct {
+	done  chan struct{}
+	creds Credentials
+	err   error
+}
+
 type cachedProvider struct {
 	inner         CredentialsProvider
 	refreshBuffer time.Duration
 	now           func() time.Time
 
-	mu     sync.Mutex
-	cached Credentials
-	valid  bool
+	mu       sync.RWMutex
+	cached   Credentials
+	valid    bool
+	inflight *credRefreshCall
 }
 
 // Cached wraps provider so credentials are reused across requests until within
@@ -121,23 +144,62 @@ func Cached(provider CredentialsProvider, opts *CacheOptions) CredentialsProvide
 	}
 }
 
-func (c *cachedProvider) Credentials(ctx context.Context) (Credentials, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (c *cachedProvider) isFreshLocked() bool {
+	return c.valid && (c.cached.Expires.IsZero() || c.now().Add(c.refreshBuffer).Before(c.cached.Expires))
+}
 
-	if c.valid && (c.cached.Expires.IsZero() || c.now().Add(c.refreshBuffer).Before(c.cached.Expires)) {
-		return c.cached, nil
+func (c *cachedProvider) Credentials(ctx context.Context) (Credentials, error) {
+	c.mu.RLock()
+	if c.isFreshLocked() {
+		creds := c.cached
+		c.mu.RUnlock()
+		return creds, nil
 	}
-	if c.inner == nil {
-		return Credentials{}, errors.New("auth: nil credentials provider")
-	}
-	creds, err := c.inner.Credentials(ctx)
-	if err != nil {
+	c.mu.RUnlock()
+
+	if err := ctx.Err(); err != nil {
 		return Credentials{}, err
 	}
-	c.cached = creds
-	c.valid = true
-	return creds, nil
+
+	c.mu.Lock()
+	if c.isFreshLocked() {
+		creds := c.cached
+		c.mu.Unlock()
+		return creds, nil
+	}
+	if c.inner == nil {
+		c.mu.Unlock()
+		return Credentials{}, errors.New("auth: nil credentials provider")
+	}
+
+	call := c.inflight
+	if call == nil {
+		call = &credRefreshCall{done: make(chan struct{})}
+		c.inflight = call
+		refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultRefreshTimeout)
+		go func() {
+			defer cancel()
+			creds, err := c.inner.Credentials(refreshCtx)
+			c.mu.Lock()
+			if err == nil {
+				c.cached = creds
+				c.valid = true
+			}
+			c.inflight = nil
+			call.creds = creds
+			call.err = err
+			close(call.done)
+			c.mu.Unlock()
+		}()
+	}
+	c.mu.Unlock()
+
+	select {
+	case <-call.done:
+		return call.creds, call.err
+	case <-ctx.Done():
+		return Credentials{}, ctx.Err()
+	}
 }
 
 // Chain tries providers in order and returns the first credentials retrieved
