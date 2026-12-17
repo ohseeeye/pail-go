@@ -356,18 +356,22 @@ func TestObjectWriterBufferReuseBoundsAllocations(t *testing.T) {
 
 func TestStressConcurrentFaultsAndNoGoroutineLeaks(t *testing.T) {
 	f := newFakeS3()
-	var reqCount atomic.Int64
+	var partAttempts sync.Map
 	faulty := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		n := reqCount.Add(1)
-		// Inject transient 503 on every 7th UploadPart and hard 500 on keys containing "hardfail".
+		// Inject a deterministic transient 503 on the first attempt of every odd
+		// UploadPart/UploadPartCopy, and a hard 400 on part 3 of "hardfail" keys.
 		if r.Method == http.MethodPut && r.URL.Query().Has("uploadId") {
-			if strings.Contains(r.URL.Path, "hardfail") && r.URL.Query().Get("partNumber") == "3" {
+			partStr := r.URL.Query().Get("partNumber")
+			if strings.Contains(r.URL.Path, "hardfail") && partStr == "3" {
 				writeXML(w, http.StatusBadRequest, `<Error><Code>InvalidPart</Code><Message>injected hard failure</Message></Error>`)
 				return
 			}
-			if n%7 == 0 {
-				writeXML(w, http.StatusServiceUnavailable, `<Error><Code>SlowDown</Code><Message>transient</Message></Error>`)
-				return
+			if partNum, err := strconv.Atoi(partStr); err == nil && partNum%2 == 1 {
+				attemptKey := r.URL.Query().Get("uploadId") + ":" + partStr
+				if _, seen := partAttempts.LoadOrStore(attemptKey, true); !seen {
+					writeXML(w, http.StatusServiceUnavailable, `<Error><Code>SlowDown</Code><Message>transient</Message></Error>`)
+					return
+				}
 			}
 		}
 		f.ServeHTTP(w, r)
