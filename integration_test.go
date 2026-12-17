@@ -984,6 +984,103 @@ func runConformanceSuite(t *testing.T, tgt testTarget) {
 		}
 	})
 
+	t.Run("ComposeAndSourceIfMatch", func(t *testing.T) {
+		b := newTestBucket(t, client)
+		t.Cleanup(func() {
+			for u, err := range b.ListUploads(ctx, nil) {
+				if err == nil {
+					_ = b.AbortUpload(ctx, u.Key, u.UploadID)
+				}
+			}
+			_, _ = b.DeleteMany(ctx, []string{"chunks/part1", "chunks/part2", "composed/single", "composed/multi"}, nil)
+			_ = client.DeleteBucket(ctx, b.Name())
+		})
+
+		part1 := make([]byte, pail.MinPartSize)
+		part2 := make([]byte, 32<<10)
+		if _, err := rand.Read(part1); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rand.Read(part2); err != nil {
+			t.Fatal(err)
+		}
+
+		info1, err := b.PutBytes(ctx, "chunks/part1", part1, &pail.PutOptions{ContentType: "application/octet-stream"})
+		if err != nil {
+			t.Fatalf("PutBytes part1: %v", err)
+		}
+		info2, err := b.PutBytes(ctx, "chunks/part2", part2, &pail.PutOptions{ContentType: "application/octet-stream"})
+		if err != nil {
+			t.Fatalf("PutBytes part2: %v", err)
+		}
+
+		// Single-source Compose (CopyObject fast path) with SourceIfMatch.
+		if _, err := b.Compose(ctx, "composed/single", []pail.ComposeSource{{Key: "chunks/part2", IfMatch: `"0000000000000000"`}}, nil); !errors.Is(err, pail.ErrPreconditionFailed) {
+			t.Fatalf("Compose single stale SourceIfMatch: got %v, want ErrPreconditionFailed", err)
+		}
+		if _, err := b.Compose(ctx, "composed/single", []pail.ComposeSource{{Key: "chunks/part2", IfMatch: info2.ETag}}, &pail.ComposeOptions{
+			ContentType: "application/octet-stream",
+			IfNoneMatch: "*",
+		}); err != nil {
+			t.Fatalf("Compose single: %v", err)
+		}
+		rc, err := b.Get(ctx, "composed/single", nil)
+		if err != nil {
+			t.Fatalf("Get composed/single: %v", err)
+		}
+		gotSingle, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil || !bytes.Equal(gotSingle, part2) {
+			t.Fatalf("composed/single mismatch: len=%d err=%v", len(gotSingle), err)
+		}
+
+		// Multi-source Compose (concurrent UploadPartCopy) with SourceIfMatch.
+		if _, err := b.Compose(ctx, "composed/multi", []pail.ComposeSource{
+			{Key: "chunks/part1", IfMatch: info1.ETag},
+			{Key: "chunks/part2", IfMatch: `"0000000000000000"`},
+		}, &pail.ComposeOptions{Concurrency: 2}); !errors.Is(err, pail.ErrPreconditionFailed) {
+			t.Fatalf("Compose multi stale SourceIfMatch: got %v, want ErrPreconditionFailed", err)
+		}
+
+		if _, err := b.Compose(ctx, "composed/multi", []pail.ComposeSource{
+			{Key: "chunks/part1", IfMatch: info1.ETag},
+			{Key: "chunks/part2", IfMatch: info2.ETag},
+		}, &pail.ComposeOptions{
+			ContentType: "application/octet-stream",
+			IfNoneMatch: "*",
+			Concurrency: 2,
+		}); err != nil {
+			t.Fatalf("Compose multi: %v", err)
+		}
+
+		wantHash := sha256.New()
+		wantHash.Write(part1)
+		wantHash.Write(part2)
+		wantSum := wantHash.Sum(nil)
+
+		rc, err = b.Get(ctx, "composed/multi", nil)
+		if err != nil {
+			t.Fatalf("Get composed/multi: %v", err)
+		}
+		gotHash := sha256.New()
+		n, err := io.Copy(gotHash, rc)
+		_ = rc.Close()
+		if err != nil || n != int64(len(part1)+len(part2)) || !bytes.Equal(gotHash.Sum(nil), wantSum) {
+			t.Fatalf("composed/multi round-trip mismatch: n=%d err=%v", n, err)
+		}
+
+		// Verify destination IfNoneMatch=* rejects overwriting composed/multi.
+		if _, err := b.Compose(ctx, "composed/multi", []pail.ComposeSource{
+			{Key: "chunks/part1", IfMatch: info1.ETag},
+			{Key: "chunks/part2", IfMatch: info2.ETag},
+		}, &pail.ComposeOptions{
+			ContentType: "application/octet-stream",
+			IfNoneMatch: "*",
+		}); !errors.Is(err, pail.ErrPreconditionFailed) {
+			t.Fatalf("Compose multi duplicate IfNoneMatch=*: got %v, want ErrPreconditionFailed", err)
+		}
+	})
+
 	t.Run("ObjectWriterResumeCancelAndContextAbort", func(t *testing.T) {
 		b := newTestBucket(t, client)
 		t.Cleanup(func() {

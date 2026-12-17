@@ -17,7 +17,7 @@ Requires Go 1.25 or newer.
 
 - **Zero third-party dependencies** — Go 1.25 standard library only.
 - **Focused S3 surface** — `Stat`, `Get`, `GetRange`, `Put`, `PutBytes`,
-  `OpenWriter` / `ResumeWriter`, `List`, `Copy`, `Move`, `Delete`, `DeleteMany`,
+  `OpenWriter` / `ResumeWriter`, `List`, `Copy`, `Compose`, `Move`, `Delete`, `DeleteMany`,
   `ListUploads`, `ListParts`, `AbortUpload`, `PresignGet` / `PresignHead` / `PresignPut`,
   plus bucket CRUD.
 - **Pluggable auth (`auth`)**:

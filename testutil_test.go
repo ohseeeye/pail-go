@@ -492,11 +492,20 @@ func (f *fakeS3) handleMultipartObject(w http.ResponseWriter, r *http.Request, b
 				writeXML(w, http.StatusNotFound, `<Error><Code>NoSuchKey</Code><Message>missing src</Message></Error>`)
 				return
 			}
-			rng, _ := strings.CutPrefix(r.Header.Get("X-Amz-Copy-Source-Range"), "bytes=")
-			sStr, eStr, _ := strings.Cut(rng, "-")
-			s, _ := strconv.Atoi(sStr)
-			e, _ := strconv.Atoi(eStr)
-			chunk := slices.Clone(srcObj.data[s : e+1])
+			if srcIfMatch := r.Header.Get("X-Amz-Copy-Source-If-Match"); srcIfMatch != "" && srcObj.etag != srcIfMatch {
+				writeXML(w, http.StatusPreconditionFailed, `<Error><Code>PreconditionFailed</Code><Message>copy source etag mismatch</Message></Error>`)
+				return
+			}
+			var chunk []byte
+			if rawRange := r.Header.Get("X-Amz-Copy-Source-Range"); rawRange != "" {
+				rng, _ := strings.CutPrefix(rawRange, "bytes=")
+				sStr, eStr, _ := strings.Cut(rng, "-")
+				s, _ := strconv.Atoi(sStr)
+				e, _ := strconv.Atoi(eStr)
+				chunk = slices.Clone(srcObj.data[s : e+1])
+			} else {
+				chunk = slices.Clone(srcObj.data)
+			}
 			etag := `"` + sha256Hex(chunk)[:16] + `"`
 			up.parts[partNum] = fakePart{data: chunk, etag: etag}
 			writeXML(w, http.StatusOK, fmt.Sprintf(`<CopyPartResult><ETag>%s</ETag></CopyPartResult>`, etag))
@@ -527,6 +536,15 @@ func (f *fakeS3) handleMultipartObject(w http.ResponseWriter, r *http.Request, b
 	case http.MethodPost:
 		if f.inlineCompleteErr {
 			writeXML(w, http.StatusOK, `<Error><Code>InternalError</Code><Message>inline complete failure</Message></Error>`)
+			return
+		}
+		existing, dstExists := objs[key]
+		if r.Header.Get("If-None-Match") == "*" && dstExists {
+			writeXML(w, http.StatusPreconditionFailed, `<Error><Code>PreconditionFailed</Code><Message>exists</Message></Error>`)
+			return
+		}
+		if ifMatch := r.Header.Get("If-Match"); ifMatch != "" && (!dstExists || existing.etag != ifMatch) {
+			writeXML(w, http.StatusPreconditionFailed, `<Error><Code>PreconditionFailed</Code><Message>etag mismatch</Message></Error>`)
 			return
 		}
 		var req completeMultipartUploadRequest
@@ -570,6 +588,19 @@ func (f *fakeS3) handleCopyObject(w http.ResponseWriter, r *http.Request, key st
 	srcObj, ok := f.resolveCopySource(r.Header.Get("X-Amz-Copy-Source"))
 	if !ok {
 		writeXML(w, http.StatusNotFound, `<Error><Code>NoSuchKey</Code><Message>missing src</Message></Error>`)
+		return
+	}
+	if srcIfMatch := r.Header.Get("X-Amz-Copy-Source-If-Match"); srcIfMatch != "" && srcObj.etag != srcIfMatch {
+		writeXML(w, http.StatusPreconditionFailed, `<Error><Code>PreconditionFailed</Code><Message>copy source etag mismatch</Message></Error>`)
+		return
+	}
+	existing, dstExists := objs[key]
+	if r.Header.Get("If-None-Match") == "*" && dstExists {
+		writeXML(w, http.StatusPreconditionFailed, `<Error><Code>PreconditionFailed</Code><Message>exists</Message></Error>`)
+		return
+	}
+	if ifMatch := r.Header.Get("If-Match"); ifMatch != "" && (!dstExists || existing.etag != ifMatch) {
+		writeXML(w, http.StatusPreconditionFailed, `<Error><Code>PreconditionFailed</Code><Message>etag mismatch</Message></Error>`)
 		return
 	}
 	ct := srcObj.contentType
