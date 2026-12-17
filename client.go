@@ -48,7 +48,9 @@ type Options struct {
 	// virtual-hosted-style URLs (`https://{bucket}.{host}/{key}`).
 	PathStyle bool
 
-	// Transport is the underlying HTTP RoundTripper. Defaults to [http.DefaultTransport].
+	// Transport is the underlying HTTP RoundTripper. Defaults to a clone of
+	// [http.DefaultTransport] tuned for single-host S3 concurrency
+	// (MaxIdleConnsPerHost = 100).
 	Transport http.RoundTripper
 
 	// UserAgent sets the User-Agent header on outbound requests.
@@ -101,7 +103,7 @@ func New(opts *Options) (*Client, error) {
 	}
 	transport := opts.Transport
 	if transport == nil {
-		transport = http.DefaultTransport
+		transport = defaultTransport()
 	}
 	ua := opts.UserAgent
 	if ua == "" {
@@ -139,6 +141,38 @@ func (c *Client) Bucket(name string) *Bucket {
 	}
 }
 
+// CloseIdleConnections closes any idle keep-alive connections held by the
+// client's underlying HTTP transport.
+func (c *Client) CloseIdleConnections() {
+	c.httpClient.CloseIdleConnections()
+}
+
+const (
+	defaultMaxIdleConnsPerHost = 100
+	maxDrainBytes              = 64 << 10
+)
+
+func defaultTransport() http.RoundTripper {
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		t := dt.Clone()
+		t.MaxIdleConns = max(t.MaxIdleConns, defaultMaxIdleConnsPerHost)
+		t.MaxIdleConnsPerHost = defaultMaxIdleConnsPerHost
+		return t
+	}
+	return http.DefaultTransport
+}
+
+// drainBody discards up to maxDrainBytes from r so Go's HTTP/1.1 transport can
+// return the underlying persistent connection to its idle pool on Close.
+// TODO: Remove once go.mod is bumped to Go 1.27+, where net/http automatically
+// drains HTTP/1 response bodies on Close (golang/go#77370).
+func drainBody(r io.Reader) {
+	if r == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(r, maxDrainBytes))
+}
+
 type requestSpec struct {
 	method        string
 	bucket        string
@@ -167,15 +201,30 @@ func (c *Client) do(ctx context.Context, spec requestSpec) (*http.Response, erro
 	var (
 		seeker      io.ReadSeeker
 		startOffset int64
+		bytesSnap   *bytes.Reader
+		stringsSnap *strings.Reader
 		replayable  bool
 	)
-	if body == nil || body == http.NoBody {
+	switch v := body.(type) {
+	case nil:
 		replayable = true
-	} else if rs, ok := body.(io.ReadSeeker); ok {
-		if off, err := rs.Seek(0, io.SeekCurrent); err == nil {
-			seeker = rs
-			startOffset = off
+	case *bytes.Reader:
+		cp := *v
+		bytesSnap = &cp
+		replayable = true
+	case *strings.Reader:
+		cp := *v
+		stringsSnap = &cp
+		replayable = true
+	default:
+		if body == http.NoBody {
 			replayable = true
+		} else if rs, ok := body.(io.ReadSeeker); ok {
+			if off, err := rs.Seek(0, io.SeekCurrent); err == nil {
+				seeker = rs
+				startOffset = off
+				replayable = true
+			}
 		}
 	}
 
@@ -185,8 +234,26 @@ func (c *Client) do(ctx context.Context, spec requestSpec) (*http.Response, erro
 	}
 
 	for attempt := range attempts {
-		reqBody := body
-		if seeker != nil {
+		var (
+			reqBody = body
+			getBody func() (io.ReadCloser, error)
+		)
+		switch {
+		case bytesSnap != nil:
+			r := *bytesSnap
+			reqBody = io.NopCloser(&r)
+			getBody = func() (io.ReadCloser, error) {
+				r := *bytesSnap
+				return io.NopCloser(&r), nil
+			}
+		case stringsSnap != nil:
+			r := *stringsSnap
+			reqBody = io.NopCloser(&r)
+			getBody = func() (io.ReadCloser, error) {
+				r := *stringsSnap
+				return io.NopCloser(&r), nil
+			}
+		case seeker != nil:
 			if attempt > 0 {
 				if _, err := seeker.Seek(startOffset, io.SeekStart); err != nil {
 					return nil, fmt.Errorf("s3: rewind body for retry: %w", err)
@@ -199,6 +266,9 @@ func (c *Client) do(ctx context.Context, spec requestSpec) (*http.Response, erro
 		req, err := http.NewRequestWithContext(ctx, spec.method, u.String(), reqBody)
 		if err != nil {
 			return nil, err
+		}
+		if getBody != nil {
+			req.GetBody = getBody
 		}
 		// Preserve exact Path/RawPath built by BuildURL so net/http does not re-escape.
 		req.URL = u
@@ -234,7 +304,7 @@ func (c *Client) do(ctx context.Context, spec requestSpec) (*http.Response, erro
 
 		if attempt+1 < attempts && isRetryableStatus(resp.StatusCode) {
 			delay := retryDelay(attempt, c.retryBaseDelay, resp)
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+			drainBody(resp.Body)
 			_ = resp.Body.Close()
 			if sleepErr := sleepContext(ctx, delay); sleepErr != nil {
 				return nil, sleepErr
@@ -332,7 +402,10 @@ func (c *Client) ListBuckets(ctx context.Context) ([]BucketInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		drainBody(resp.Body)
+		_ = resp.Body.Close()
+	}()
 
 	var out listBucketsResult
 	if err := xml.NewDecoder(resp.Body).Decode(&out); err != nil {
@@ -368,6 +441,7 @@ func (c *Client) CreateBucket(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
+	drainBody(resp.Body)
 	return resp.Body.Close()
 }
 
@@ -388,6 +462,7 @@ func (c *Client) HeadBucket(ctx context.Context, name string) error {
 		}
 		return err
 	}
+	drainBody(resp.Body)
 	return resp.Body.Close()
 }
 
@@ -404,6 +479,7 @@ func (c *Client) DeleteBucket(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
+	drainBody(resp.Body)
 	return resp.Body.Close()
 }
 

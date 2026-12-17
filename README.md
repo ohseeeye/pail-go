@@ -11,11 +11,11 @@ Cloud Storage (XML API)**, **Cloudflare R2**, **MinIO / [`pgsty/silo`](https://g
 go get github.com/ohseeeye/pail-go
 ```
 
-Requires Go 1.25 or newer.
+Requires Go 1.26 or newer.
 
 ## Highlights
 
-- **Zero third-party dependencies** — Go 1.25 standard library only.
+- **Zero third-party dependencies** — Go 1.26 standard library only.
 - **Focused S3 surface** — `Stat`, `Get`, `GetRange`, `Put`, `PutBytes`,
   `OpenWriter` / `ResumeWriter`, `List`, `Copy`, `Compose`, `Move`, `Delete`, `DeleteMany`,
   `ListUploads`, `ListParts`, `AbortUpload`, `PresignGet` / `PresignHead` / `PresignPut`,
@@ -26,7 +26,7 @@ Requires Go 1.25 or newer.
     plus `AssumeRole` chaining and `Cached`.
   - Keyless GCS XML API via `Bearer(auth.GCEMetadata(nil))` on GKE, Cloud Run, and GCE.
   - Explicit `NoAuth()` for local development (`pail -dev`).
-- **Ergonomic Go 1.25 APIs**:
+- **Ergonomic Go 1.26 APIs**:
   - Streaming & resumable `ObjectWriter` (modeled after `oci.BlobWriter`) with
     single-`PutObject` fast path, fixed-size multipart parts, and bounded concurrency.
   - Eager `ObjectReader` (404/403 surface immediately on `Get`).

@@ -104,7 +104,10 @@ func (b *Bucket) deleteBatch(ctx context.Context, keys []string) ([]DeleteError,
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		drainBody(resp.Body)
+		_ = resp.Body.Close()
+	}()
 
 	var res deleteObjectsResult
 	if err := xml.NewDecoder(resp.Body).Decode(&res); err != nil {
